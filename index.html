@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>TraceCam — camera tracing overlay</title>
+<style>
+  :root {
+    --bar-bg: rgba(20, 20, 24, 0.82);
+    --fg: #f2f2f5;
+    --accent: #4da3ff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  #cam {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  #overlay {
+    position: fixed;
+    left: 50%;
+    top: 50%;
+    max-width: none;
+    pointer-events: none;
+    display: none;
+    will-change: transform, opacity;
+  }
+
+  /* Full-screen gesture surface (sits above video+photo, below controls) */
+  #stage {
+    position: fixed;
+    inset: 0;
+    touch-action: none;
+    cursor: grab;
+  }
+  #stage.dragging { cursor: grabbing; }
+  #stage.locked { cursor: default; }
+
+  #camError {
+    position: fixed;
+    top: 40%;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: 34em;
+    padding: 1em 1.4em;
+    background: var(--bar-bg);
+    border-radius: 12px;
+    text-align: center;
+    line-height: 1.45;
+    display: none;
+    z-index: 5;
+  }
+
+  #hint {
+    position: fixed;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 6px 14px;
+    background: var(--bar-bg);
+    border-radius: 999px;
+    font-size: 13px;
+    white-space: nowrap;
+    z-index: 5;
+    opacity: 0.9;
+    transition: opacity 0.6s;
+  }
+  #hint.fade { opacity: 0; pointer-events: none; }
+
+  #controls {
+    position: fixed;
+    left: 50%;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    background: var(--bar-bg);
+    border-radius: 14px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    z-index: 10;
+    max-width: calc(100vw - 16px);
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  button {
+    font: inherit;
+    font-size: 14px;
+    color: var(--fg);
+    background: rgba(255, 255, 255, 0.12);
+    border: none;
+    border-radius: 9px;
+    padding: 8px 12px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  button:hover { background: rgba(255, 255, 255, 0.22); }
+  button.active { background: var(--accent); color: #fff; }
+  button:disabled { opacity: 0.4; cursor: default; }
+
+  .sliderGroup {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+  }
+  input[type="range"] {
+    width: 130px;
+    accent-color: var(--accent);
+  }
+  #opacityVal {
+    min-width: 3.2em;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+</style>
+</head>
+<body>
+
+<video id="cam" autoplay playsinline muted></video>
+<img id="overlay" alt="">
+<div id="stage"></div>
+
+<div id="camError"></div>
+<div id="hint">Load a photo, then drag to move · pinch or scroll to zoom · shift+scroll (or two fingers) to rotate</div>
+
+<div id="controls">
+  <button id="loadBtn">📷 Load photo</button>
+  <input type="file" id="fileInput" accept="image/*" hidden>
+  <div class="sliderGroup">
+    <span>Opacity</span>
+    <input type="range" id="opacity" min="0" max="100" value="50" disabled>
+    <span id="opacityVal">50%</span>
+  </div>
+  <button id="lockBtn" disabled>🔓 Lock</button>
+  <button id="resetBtn" disabled>Reset</button>
+</div>
+
+<script>
+"use strict";
+
+const video      = document.getElementById("cam");
+const overlay    = document.getElementById("overlay");
+const stage      = document.getElementById("stage");
+const camError   = document.getElementById("camError");
+const hint       = document.getElementById("hint");
+const loadBtn    = document.getElementById("loadBtn");
+const fileInput  = document.getElementById("fileInput");
+const opacitySl  = document.getElementById("opacity");
+const opacityVal = document.getElementById("opacityVal");
+const lockBtn    = document.getElementById("lockBtn");
+const resetBtn   = document.getElementById("resetBtn");
+
+// Photo transform state: offset from screen center, in CSS pixels.
+const state = { x: 0, y: 0, scale: 1, rot: 0, locked: false };
+let hasImage = false;
+let objectUrl = null;
+
+function apply() {
+  overlay.style.transform =
+    `translate(calc(-50% + ${state.x}px), calc(-50% + ${state.y}px)) ` +
+    `rotate(${state.rot}deg) scale(${state.scale})`;
+}
+
+function setOpacity(pct) {
+  overlay.style.opacity = pct / 100;
+  opacityVal.textContent = Math.round(pct) + "%";
+}
+
+// ---------- Camera ----------
+
+async function startCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showCamError("This browser can't access the camera from this page. " +
+      "Try Chrome, Edge, Firefox, or Safari — opened directly (file://) or via https/localhost.");
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "environment", width: { ideal: 1920 } },
+      audio: false,
+    });
+    video.srcObject = stream;
+    camError.style.display = "none";
+  } catch (err) {
+    showCamError("Camera unavailable (" + err.name + "). " +
+      "Check that camera permission is allowed for this page, then click here to retry. " +
+      "You can still load a photo and use the opacity slider without the camera.");
+  }
+}
+
+function showCamError(msg) {
+  camError.textContent = msg;
+  camError.style.display = "block";
+}
+camError.addEventListener("click", startCamera);
+startCamera();
+
+// ---------- Photo loading (stays 100% local — file picker, drag-drop, paste) ----------
+
+function loadImageFile(file) {
+  if (!file || !file.type.startsWith("image/")) return;
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+  objectUrl = URL.createObjectURL(file);
+  overlay.onload = () => {
+    // Start at a size that fits comfortably on screen.
+    const fit = 0.8 * Math.min(
+      window.innerWidth / overlay.naturalWidth,
+      window.innerHeight / overlay.naturalHeight,
+    );
+    state.x = 0; state.y = 0; state.rot = 0;
+    state.scale = Math.min(1, fit) || 1;
+    hasImage = true;
+    overlay.style.display = "block";
+    opacitySl.disabled = lockBtn.disabled = resetBtn.disabled = false;
+    setOpacity(opacitySl.value);
+    apply();
+    hint.classList.add("fade");
+  };
+  overlay.src = objectUrl;
+}
+
+loadBtn.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => loadImageFile(fileInput.files[0]));
+
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  loadImageFile(e.dataTransfer.files[0]);
+});
+window.addEventListener("paste", (e) => {
+  const item = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith("image/"));
+  if (item) loadImageFile(item.getAsFile());
+});
+
+// ---------- Controls ----------
+
+opacitySl.addEventListener("input", () => setOpacity(opacitySl.value));
+
+lockBtn.addEventListener("click", () => {
+  state.locked = !state.locked;
+  lockBtn.textContent = state.locked ? "🔒 Locked" : "🔓 Lock";
+  lockBtn.classList.toggle("active", state.locked);
+  stage.classList.toggle("locked", state.locked);
+});
+
+resetBtn.addEventListener("click", () => {
+  state.x = 0; state.y = 0; state.rot = 0; state.scale = 1;
+  opacitySl.value = 50;
+  setOpacity(50);
+  apply();
+});
+
+// ---------- Gestures: drag / pinch-zoom / rotate ----------
+
+const pointers = new Map(); // pointerId -> {x, y}
+const gesturesActive = () => hasImage && !state.locked;
+
+stage.addEventListener("pointerdown", (e) => {
+  if (!gesturesActive()) return;
+  stage.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  stage.classList.add("dragging");
+});
+
+stage.addEventListener("pointermove", (e) => {
+  if (!pointers.has(e.pointerId)) return;
+
+  if (pointers.size === 1) {
+    const prev = pointers.get(e.pointerId);
+    state.x += e.clientX - prev.x;
+    state.y += e.clientY - prev.y;
+  } else if (pointers.size === 2) {
+    const [idA, idB] = [...pointers.keys()];
+    const oldA = pointers.get(idA), oldB = pointers.get(idB);
+    const newA = idA === e.pointerId ? { x: e.clientX, y: e.clientY } : oldA;
+    const newB = idB === e.pointerId ? { x: e.clientX, y: e.clientY } : oldB;
+
+    const oldMid = { x: (oldA.x + oldB.x) / 2, y: (oldA.y + oldB.y) / 2 };
+    const newMid = { x: (newA.x + newB.x) / 2, y: (newA.y + newB.y) / 2 };
+    const oldVec = { x: oldB.x - oldA.x, y: oldB.y - oldA.y };
+    const newVec = { x: newB.x - newA.x, y: newB.y - newA.y };
+    const oldLen = Math.hypot(oldVec.x, oldVec.y);
+    const newLen = Math.hypot(newVec.x, newVec.y);
+    if (oldLen < 1 || newLen < 1) { pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); return; }
+
+    const k  = newLen / oldLen;
+    const dA = Math.atan2(newVec.y, newVec.x) - Math.atan2(oldVec.y, oldVec.x);
+
+    // Move the photo center as a rigid similarity transform about the pinch midpoint.
+    const cx = window.innerWidth / 2 + state.x;
+    const cy = window.innerHeight / 2 + state.y;
+    const dx = cx - oldMid.x, dy = cy - oldMid.y;
+    const cos = Math.cos(dA), sin = Math.sin(dA);
+    const ncx = newMid.x + k * (dx * cos - dy * sin);
+    const ncy = newMid.y + k * (dx * sin + dy * cos);
+
+    state.x = ncx - window.innerWidth / 2;
+    state.y = ncy - window.innerHeight / 2;
+    state.scale *= k;
+    state.rot += dA * 180 / Math.PI;
+  }
+
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  apply();
+});
+
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0) stage.classList.remove("dragging");
+}
+stage.addEventListener("pointerup", endPointer);
+stage.addEventListener("pointercancel", endPointer);
+
+// Mouse/trackpad: scroll = zoom about cursor, shift+scroll = rotate.
+stage.addEventListener("wheel", (e) => {
+  if (!gesturesActive()) return;
+  e.preventDefault();
+  if (e.shiftKey) {
+    // Horizontal wheel deltas appear when shift is held in some browsers.
+    state.rot += (e.deltaY || e.deltaX) * 0.15;
+  } else {
+    const k = Math.exp(-e.deltaY * 0.002);
+    const cx = window.innerWidth / 2 + state.x;
+    const cy = window.innerHeight / 2 + state.y;
+    state.x = e.clientX + k * (cx - e.clientX) - window.innerWidth / 2;
+    state.y = e.clientY + k * (cy - e.clientY) - window.innerHeight / 2;
+    state.scale *= k;
+  }
+  apply();
+}, { passive: false });
+
+// Keyboard nudges for fine alignment.
+window.addEventListener("keydown", (e) => {
+  if (!gesturesActive() || e.target.tagName === "INPUT") return;
+  const step = e.shiftKey ? 1 : 5;
+  switch (e.key) {
+    case "ArrowLeft":  state.x -= step; break;
+    case "ArrowRight": state.x += step; break;
+    case "ArrowUp":    state.y -= step; break;
+    case "ArrowDown":  state.y += step; break;
+    case "+": case "=": state.scale *= 1.05; break;
+    case "-": case "_": state.scale /= 1.05; break;
+    case "[": state.rot -= e.shiftKey ? 0.2 : 1; break;
+    case "]": state.rot += e.shiftKey ? 0.2 : 1; break;
+    default: return;
+  }
+  e.preventDefault();
+  apply();
+});
+</script>
+</body>
+</html>
