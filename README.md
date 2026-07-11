@@ -3,11 +3,19 @@
 A single-file webpage for tracing: your camera feed fills the screen, and a photo
 you pick is overlaid on top with adjustable opacity so you can line things up and trace.
 
-**No hosting, no uploads.** Everything is one `index.html`. The photo is read
-directly by your browser from your disk (or clipboard) and never leaves your
-machine — there is no server and no network traffic at all.
+**No uploads.** The photo is read directly by your browser from your disk (or
+clipboard) and never leaves your machine — it's processed entirely on-device, with
+no photo data sent to any server. The whole app is one `index.html`.
 
-## Use it
+## Try it
+
+**→ [starmer.github.io/trace-cam](https://starmer.github.io/trace-cam/)**
+
+This is the easiest way, and the one to use on your **phone or tablet** — mobile
+browsers only allow camera access over HTTPS, which the hosted page provides. Open
+the link, allow camera access, then load a photo and trace.
+
+## Or run it locally
 
 1. Open `index.html` in Chrome, Edge, Firefox, or Safari (double-click the file).
 2. Allow camera access when prompted.
